@@ -19,6 +19,24 @@ In this lab, your team builds an automated backup pipeline for your PostgreSQL d
 - Week 7 complete: security controls applied, CI pipeline passing
 - Application is running with data in the database
 
+### Pulling This Week's Starter Content Into Your Team Repo
+
+This repo (`inet4031-week08`) is instructor-provided starter/reference content for Week 8, not something you clone standalone. Pull only what you need into your team's single repo. The System Admin leads this step.
+
+```bash
+git clone https://github.com/INET4031-Labs/inet4031-week08.git temp-week08
+rm -rf temp-week08/.git
+mkdir -p week-8
+mv temp-week08/week-8/. week-8/
+cp -r temp-week08/docs/. docs/
+cp temp-week08/scripts/check-week8.sh scripts/
+rm -rf temp-week08
+```
+
+> **Why remove `temp-week08/.git` before copying anything in?** If you skip that step, you'd end up with a second, independent Git repository nested inside your team's repository. Git would track your team repo but ignore everything inside `temp-week08`, so none of the starter files would actually show up when you check `git status`.
+
+`week-8/restic-env.sh` and `week-8/runbook.md` land in `week-8/` and still have `TODO` placeholders (credentials, measured values) for you to fill in -- they are starting points, not finished answers. `.github/workflows/backup.yml` is **not** provided -- you write it yourself in Part 3. `docs/` merges into your repo's root-level `docs/`.
+
 ---
 
 ### Part 1: Provision MinIO
@@ -67,7 +85,7 @@ docker run --rm --network host minio/mc:latest alias set local http://localhost:
 docker run --rm --network host minio/mc:latest mb local/backups
 ```
 
-**Discussion (add to Google Doc):** MinIO provides an S3-compatible API. If you later wanted to move backups to AWS S3, what would change in your restic configuration? What would NOT change?
+**Discussion (add to Google Doc):** MinIO provides an S3-compatible API. If you later wanted to move backups to AWS S3, what would change in your restic configuration? What would NOT change? Your backup target (MinIO) runs inside the same team container as your application - what class of failure would destroy both your application data AND your backups simultaneously? How would you redesign the backup target placement to survive that failure?
 
 ---
 
@@ -76,7 +94,7 @@ docker run --rm --network host minio/mc:latest mb local/backups
 **Step 6.** Install restic.
 
 ```bash
-apt-get install -y restic
+sudo dnf install -y restic
 ```
 
 **Step 7.** Create `week-8/restic-env.sh`. Source this file before running any restic commands.
@@ -115,6 +133,8 @@ restic snapshots
 
 Expected: a table showing one snapshot with timestamp, tags, and path.
 
+**Take a screenshot of `restic snapshots` showing at least one snapshot. Add it to your team's Google Doc.**
+
 **Step 11.** Apply a retention policy.
 
 ```bash
@@ -125,7 +145,7 @@ restic forget --prune \
   --keep-monthly 3
 ```
 
-**Discussion (add to Google Doc):** The retention policy keeps 7 daily, 4 weekly, and 3 monthly snapshots. If a corruption went undetected for 10 days, could you recover clean data?
+**Discussion (add to Google Doc):** The retention policy keeps 7 daily, 4 weekly, and 3 monthly snapshots. If a corruption was introduced on day 1 and went undetected until day 10, could you recover clean data? What would you change to guarantee recovery from a corruption that old?
 
 ---
 
@@ -167,7 +187,11 @@ jobs:
           restic forget --prune --keep-daily 7 --keep-weekly 4 --keep-monthly 3
 ```
 
+**Discussion (add to Google Doc):** restic encrypts backups by default. You stored the encryption password as a GitHub Actions secret. What are the risks of this approach, and what would a production team do differently? The backup workflow runs at 02:00 UTC daily - what is your RPO based on this schedule? If the database is updated every 10 minutes, how much data is at risk in the worst case?
+
 **Step 14.** Trigger the backup workflow manually from the Actions tab.
+
+**Take a screenshot of the backup workflow succeeding in GitHub Actions. Add it to your team's Google Doc.**
 
 ---
 
@@ -204,6 +228,8 @@ curl http://localhost:8080/incidents
 
 Expected: an error response.
 
+**Take a screenshot of the application returning an error after `DROP TABLE`. Add it to your team's Google Doc.**
+
 **Step 19.** Stop application components to avoid writes during restore.
 
 ```bash
@@ -232,7 +258,11 @@ docker compose -f week-2/docker-compose.yml exec db \
 
 Row count should match the pre-drill value.
 
+**Take a screenshot of the application returning the correct row count after restore. Add it to your team's Google Doc.**
+
 **Step 23.** Stop the timer. Record elapsed time as your measured RTO.
+
+**Discussion (add to Google Doc):** How did your measured RTO compare to the 15-minute target? If it was over, which step took longest and what would you change?
 
 ---
 
@@ -311,6 +341,8 @@ Row count before the drill matches row count after recovery. Both documented in 
 ./scripts/check-week8.sh
 ```
 
+**Take a screenshot of `./scripts/check-week8.sh` passing. Add it to your team's Google Doc.**
+
 ---
 
 ### Deliverables
@@ -320,26 +352,6 @@ Row count before the drill matches row count after recovery. Both documented in 
 - `week-8/runbook.md` committed using the required format
 - Google Doc updated with recovery drill results (start time, end time, measured RTO, row count before and after)
 - `./scripts/check-week8.sh` runs clean
-
-**Screenshot requirements:**
-
-- **Screenshot 1:** `restic snapshots` showing at least one snapshot
-- **Screenshot 2:** Application returning error after DROP TABLE
-- **Screenshot 3:** Application returning correct row count after restore
-- **Screenshot 4:** Backup workflow success in GitHub Actions
-- **Screenshot 5:** `./scripts/check-week8.sh` passing
-
----
-
-### Reflection Questions (Answer in Google Doc)
-
-1. You measured an actual RTO during the recovery drill. How did your measured RTO compare to the 15-minute target? If it was over, which step took longest and what would you change?
-2. Your retention policy keeps 7 daily, 4 weekly, and 3 monthly snapshots. A corruption is introduced on day 1 and goes undetected until day 10. Can you recover clean data? What would you change to guarantee recovery from a corruption that old?
-3. restic encrypts backups by default. You stored the encryption password as a GitHub Actions secret. What are the risks of this approach, and what would a production team do differently?
-4. The backup workflow runs at 02:00 UTC daily. What is your RPO based on this schedule? If the database is updated every 10 minutes, how much data is at risk in the worst case?
-5. (Extend) Your backup target (MinIO) runs inside the same team container as your application. What class of failure would destroy both your application data AND your backups simultaneously? How would you redesign the backup target placement to survive that failure?
-
----
 
 ---
 
