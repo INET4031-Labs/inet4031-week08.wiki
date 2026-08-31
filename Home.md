@@ -1,6 +1,6 @@
 ﻿## Week 8: Data Observability and Backup Verification
 
-**Sprint 4 Async | Due before Sprint 4 Review**
+**Sprint 4 | Due before Sprint 4 Review**
 
 ### Overview
 
@@ -81,8 +81,11 @@ Expected: MinIO container with `Up` status.
 **Step 5.** Create a backup bucket.
 
 ```bash
-docker run --rm --network host minio/mc:latest alias set local http://localhost:9000 backup "${MINIO_ROOT_PASSWORD}"
-docker run --rm --network host minio/mc:latest mb local/backups
+source week-8/.env.backup
+docker run --rm --network host --entrypoint sh minio/mc:latest -c "
+  mc alias set local http://localhost:9000 backup \"\${MINIO_ROOT_PASSWORD}\" &&
+  mc mb local/backups
+"
 ```
 
 **Discussion (add to Google Doc):** MinIO provides an S3-compatible API. If you later wanted to move backups to AWS S3, what would change in your restic configuration? What would NOT change? Your backup target (MinIO) runs inside the same team container as your application - what class of failure would destroy both your application data AND your backups simultaneously? How would you redesign the backup target placement to survive that failure?
@@ -97,7 +100,7 @@ docker run --rm --network host minio/mc:latest mb local/backups
 sudo dnf install -y restic
 ```
 
-**Step 7.** Create `week-8/restic-env.sh`. Source this file before running any restic commands.
+**Step 7.** Create `week-8/restic-env.sh` and also make sure to add it into your .gitignore. Source this file before running any restic commands.
 
 ```bash
 export RESTIC_REPOSITORY="s3:http://localhost:9000/backups"
@@ -121,7 +124,7 @@ Expected: `created restic repository <id> at s3:http://localhost:9000/backups`
 
 ```bash
 source week-8/restic-env.sh
-restic backup /var/lib/docker/volumes/week-2_db-data/_data --tag postgres --tag manual
+sudo -E restic backup /var/lib/docker/volumes/week-2_db-data/_data --tag postgres --tag manual
 ```
 
 **Step 10.** Verify the backup exists.
@@ -191,11 +194,23 @@ jobs:
 
 **Step 14.** Trigger the backup workflow manually from the Actions tab.
 
-**Take a screenshot of the backup workflow succeeding in GitHub Actions. Add it to your team's Google Doc.**
+> **Why this workflow can't actually succeed here.** `RESTIC_REPOSITORY` points at `http://localhost:9000`, your team's private MinIO instance. GitHub-hosted runners (`runs-on: ubuntu-latest`) execute on GitHub's own cloud infrastructure, where `localhost` refers to that runner, not your machine. There is no way to reach a machine's private `localhost` from outside it. This isn't a credentials or config problem, it's a fundamental reachability limit. This is intentional on MinIO's part: it's meant to stay private and local, not exposed to the internet. In a real organization, this exact problem is why teams use a self-hosted runner (registered on infrastructure that *can* reach the private target) or run scheduled jobs from inside their own network instead of a public cloud runner. Triggering this workflow will fail at the `restic snapshots` step with a connection-refused error -- that failure is expected, not something to debug away.
+
+**Take a screenshot of the workflow run failing at the `restic snapshots` step with a connection-refused error.** This confirms the workflow, YAML, secrets, and trigger are all correctly configured. The failure itself is the expected result given `RESTIC_REPOSITORY` points at a private, local-only address. Add the screenshot to your team's Google Doc.**
 
 ---
 
 ### Part 4: Recovery Drill
+
+In order to go through this recovery drill, you will need to bring your Docker Compose stack up.
+```bash
+docker compose -f week-2/docker-compose.yml up -d
+```
+
+Give it a second, then confirm that it's healthy:
+```
+docker compose -f week-2/docker-compose.yml ps
+```
 
 **Step 15.** Record the row count before the drill.
 
@@ -210,10 +225,10 @@ Record in Google Doc under "Week 8 Recovery Drill."
 
 ```bash
 source week-8/restic-env.sh
-restic backup /var/lib/docker/volumes/week-2_db-data/_data --tag postgres --tag pre-drill
+sudo -E restic backup /var/lib/docker/volumes/week-2_db-data/_data --tag postgres --tag pre-drill
 ```
 
-**Step 17.** Start a timer. Drop the incidents table.
+**Step 17.** Start a timer/stopwatch to measure your RTO. Drop the incidents table.
 
 ```bash
 docker compose -f week-2/docker-compose.yml exec db \
@@ -240,7 +255,14 @@ docker compose -f week-2/docker-compose.yml stop flask nginx
 
 ```bash
 source week-8/restic-env.sh
-restic restore latest --target /tmp/restore --include /var/lib/docker/volumes/week-2_db-data/_data
+sudo -E restic restore latest --target /tmp/restore --include /var/lib/docker/volumes/week-2_db-data/_data
+```
+
+**Step 20a.** Stop the database too (Step 19 only stopped `flask` and `nginx`. `db` must also be stopped before its data files can be safely replaced), then copy the restored data back into the live Docker volume, replacing what's currently there.
+```bash
+docker compose -f week-2/docker-compose.yml stop db
+sudo rm -rf /var/lib/docker/volumes/week-2_db-data/_data
+sudo cp -a /tmp/restore/var/lib/docker/volumes/week-2_db-data/_data /var/lib/docker/volumes/week-2_db-data/_data
 ```
 
 **Step 21.** Restart the application.
@@ -260,7 +282,7 @@ Row count should match the pre-drill value.
 
 **Take a screenshot of the application returning the correct row count after restore. Add it to your team's Google Doc.**
 
-**Step 23.** Stop the timer. Record elapsed time as your measured RTO.
+**Step 23.** Stop the timer/stopwatch. Record elapsed time as your measured RTO.
 
 **Discussion (add to Google Doc):** How did your measured RTO compare to the 15-minute target? If it was over, which step took longest and what would you change?
 
@@ -315,6 +337,8 @@ The MinIO data volume and restic repository both consume disk. Record and compar
 
 ### Validation Checks
 
+**QAs:** While you're running through the validation checks, ensure that you are checking them off in the `qa-report-4.md` file in the docs/ directory of your repository and taking screenshots when necessary to put in your team's Google Docs.
+
 #### Validation Check: MinIO Is Running
 
 ```bash
@@ -338,6 +362,7 @@ Row count before the drill matches row count after recovery. Both documented in 
 #### Validation Check: Check Script Passes
 
 ```bash
+chmod +x ./scripts/check-week8.sh
 ./scripts/check-week8.sh
 ```
 
