@@ -331,7 +331,7 @@ df -h
 docker system df
 ```
 
-The MinIO data volume and restic repository both consume disk. Record and compare to your Week 7 baseline in your Google Doc under "Week 8 Storage Check."
+The MinIO data volume and restic repository both consume disk. Record and compare to your Week 6 baseline in your Google Doc under "Week 8 Storage Check."
 
 ---
 
@@ -378,5 +378,21 @@ chmod +x ./scripts/check-week8.sh
 - Google Doc updated with recovery drill results (start time, end time, measured RTO, row count before and after)
 - `./scripts/check-week8.sh` runs clean
 
+**SCRUM Masters:** Before next week & the start of Sprint 5 with week 9's lab, fill out the sprint-4-retrospective and reflect with your team members on your team's work throughout the last two weeks in Sprint 4.
+
 ---
 
+### Sprint Backlog: Preparing for Week 9
+
+Before leaving today, the Scrum Master ensures the following tickets are open:
+
+- Confirm the Week 5 Prometheus metric (container_cpu_cfs_throttled_periods_total) is still returning data before starting
+- Seed the database with the Week 9 load dataset
+- Run the baseline k6 smoke test and record results
+- Run the ramped load test and diagnose both issues using the USE method
+- Fix the CPU limit in infrastructure/flask.tf and the second identified issue, then re-measure
+- Write the Week 9 runbook using the two-incident format
+- Add a k6 load-test-gate job to the CI workflow
+- Update Google Doc with Week 9 reflections and storage check
+
+---
