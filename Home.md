@@ -1,15 +1,15 @@
-﻿## Week 8: Data Observability and Backup Verification
+## Week 8: Data Observability and Backup Verification
 
 **Sprint 4 | Due before Sprint 4 Review**
 
 ### Overview
 
-In this lab, your team builds an automated backup pipeline for your PostgreSQL database, verifies that backups actually work under a simulated failure, and measures your recovery time against a defined target. You will provision a MinIO container as an S3-compatible backup destination, automate backups with restic using a GitHub Actions scheduled workflow, apply a retention policy, and simulate real data loss with a recovery drill. After completing this lab, you will have a working backup pipeline with a verified recovery procedure and a runbook documenting both.
+In this lab, your team builds an automated backup pipeline for your PostgreSQL database, verifies that backups actually work under a simulated failure, and measures your recovery time against a defined target. You will deploy MinIO into your k3d cluster as an S3-compatible backup destination, back up your cluster's database with restic, automate backups using a GitHub Actions scheduled workflow, apply a retention policy, and simulate real data loss with a recovery drill. After completing this lab, you will have a working backup pipeline with a verified recovery procedure and a runbook documenting both.
 
 ### Learning Objectives
 
-- Provision MinIO as an S3-compatible backup target using a Docker container
-- Configure restic for PostgreSQL data volume backups to an S3-compatible backend
+- Deploy MinIO into Kubernetes as an S3-compatible backup target
+- Configure restic to back up a PostgreSQL database dump to an S3-compatible backend
 - Implement a retention policy using `restic forget --prune`
 - Automate backups using a GitHub Actions scheduled workflow with cron syntax
 - Execute a recovery drill and measure actual RTO against a stated target
@@ -17,7 +17,22 @@ In this lab, your team builds an automated backup pipeline for your PostgreSQL d
 ### Prerequisites
 
 - Week 7 complete: security controls applied, CI pipeline passing
-- Application is running with data in the database
+- Application is running in your k3d cluster with data in the database. If `kubectl exec deploy/db -- psql -U appuser -d statustracker -c "SELECT COUNT(*) FROM incidents;"` returns `0`, add a few incidents with the `curl -X POST` command from Week 2, using your Kubernetes port.
+- `restic` installed on your team's VM
+
+### Team Port Assignments
+
+MinIO runs inside your cluster, and you reach it from the VM with a port-forward. Like Prometheus in Week 5, each team needs its own port on the shared VM. Your MinIO port is 9300 plus your team number. Use this port everywhere this lab says `<your MinIO port>`.
+
+| Team Number | Kubernetes Port | Prometheus Port | MinIO Port (Week 8) |
+| ----------- | --------------- | --------------- | ------------------- |
+| 1           | 8091            | 9091            | 9301                |
+| 2           | 8092            | 9092            | 9302                |
+| 3           | 8093            | 9093            | 9303                |
+| 4           | 8094            | 9094            | 9304                |
+| 5           | 8095            | 9095            | 9305                |
+| 6           | 8096            | 9096            | 9306                |
+| 7           | 8097            | 9097            | 9307                |
 
 ### Pulling This Week's Starter Content Into Your Team Repo
 
@@ -35,13 +50,13 @@ rm -rf temp-week08
 
 > **Why remove `temp-week08/.git` before copying anything in?** If you skip that step, you'd end up with a second, independent Git repository nested inside your team's repository. Git would track your team repo but ignore everything inside `temp-week08`, so none of the starter files would actually show up when you check `git status`.
 
-`week-8/restic-env.sh` and `week-8/runbook.md` land in `week-8/` and still have `TODO` placeholders (credentials, measured values) for you to fill in -- they are starting points, not finished answers. `.github/workflows/backup.yml` is **not** provided -- you write it yourself in Part 3. `docs/` merges into your repo's root-level `docs/`.
+`week-8/restic-env.sh` and `week-8/runbook.md` land in `week-8/` and still have `TODO` placeholders (your MinIO port, measured values) for you to fill in -- they are starting points, not finished answers. `week-8/minio.yaml` and `.github/workflows/backup.yml` are **not** provided -- you write them yourself in Parts 1 and 3. `docs/` merges into your repo's root-level `docs/`.
 
 ---
 
 ### Part 1: Provision MinIO
 
-> **Background:** MinIO is an open-source, S3-compatible object storage server. Running it as a Docker container gives you an S3 endpoint without cloud credentials. restic works identically whether the target is AWS S3 or a local MinIO instance.
+> **Background:** MinIO is an open-source, S3-compatible object storage server. Running it in your Kubernetes cluster gives you an S3 endpoint without cloud credentials. restic works identically whether the target is AWS S3 or a MinIO instance in your cluster.
 
 **Step 1.** Create the directory for this week's files.
 
@@ -49,96 +64,186 @@ rm -rf temp-week08
 mkdir -p week-8
 ```
 
-**Step 2.** Generate a MinIO password and save it to a credentials file.
+**Step 2.** Generate a MinIO password and a restic password, and save them to a credentials file.
 
 ```bash
-export MINIO_ROOT_PASSWORD="$(openssl rand -base64 24)"
 echo "MINIO_ROOT_USER=backup" >> week-8/.env.backup
-echo "MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD}" >> week-8/.env.backup
+echo "MINIO_ROOT_PASSWORD=$(openssl rand -base64 24)" >> week-8/.env.backup
+echo "RESTIC_PASSWORD=$(openssl rand -base64 24)" >> week-8/.env.backup
 ```
 
-Add `week-8/.env.backup` to `.gitignore`.
+Add `week-8/.env.backup` to `.gitignore`. This file is the only copy of your restic password. If it is lost, your backups cannot be decrypted.
 
-**Step 3.** Start MinIO.
+**Step 3.** Store the MinIO credentials in your cluster as a Secret, in a new `backup` namespace.
 
 ```bash
-docker run -d --name minio \
-  -p 9000:9000 -p 9001:9001 \
-  -e MINIO_ROOT_USER=backup \
-  -e MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD}" \
-  -v minio-data:/data \
-  minio/minio server /data --console-address ":9001"
+kubectl create namespace backup
+kubectl create secret generic minio-credentials -n backup --from-env-file=week-8/.env.backup
 ```
 
-**Step 4.** Verify MinIO is running.
+**Step 4.** Create `week-8/minio.yaml`. It defines a PersistentVolumeClaim for MinIO's data, a Deployment that runs MinIO with a memory limit, and a Service other tools connect to.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: minio-data
+  namespace: backup
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  namespace: backup
+  labels:
+    app: minio
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+        - name: minio
+          image: minio/minio:latest
+          args: ["server", "/data"]
+          envFrom:
+            - secretRef:
+                name: minio-credentials
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: minio-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: backup
+spec:
+  selector:
+    app: minio
+  ports:
+    - port: 9000
+      targetPort: 9000
+```
+
+Apply it and wait for MinIO to start:
 
 ```bash
-docker ps --filter name=minio
+kubectl apply -f week-8/minio.yaml
+kubectl get pods -n backup --watch
 ```
 
-Expected: MinIO container with `Up` status.
+Expected: the `minio` pod shows `1/1 Running`. Press `Ctrl+C` once it does.
 
-**Step 5.** Create a backup bucket.
+> **Why a separate `backup` namespace?** Your Week 7 `default-deny-ingress` policy applies only to the `default` namespace. Keeping MinIO in its own namespace separates your backup target from the application it protects, and the `envFrom` line passes `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` from the Secret into the container. `RESTIC_PASSWORD` is also in that Secret, but MinIO ignores it.
+
+**Step 5.** Open a path to MinIO from the VM. Open a new terminal window, ensure that it is SSH'd into your lab environment, and run the command below, replacing `<your MinIO port>` with the number itself, without the `< >` (for example, `9303:9000` for Team 3):
+
+```bash
+kubectl port-forward -n backup service/minio <your MinIO port>:9000
+```
+
+You should see `Forwarding from 127.0.0.1:<your MinIO port> -> 9000`. Leave it running in that terminal for the rest of the lab. If you see `address already in use`, an old port-forward from a previous session is still running: run `pkill -u $USER -f "kubectl port-forward"` and try again. If your SSH session drops, run this step again.
+
+**Step 6.** Create a backup bucket. Back in your main terminal, from your repo root:
 
 ```bash
 source week-8/.env.backup
 docker run --rm --network host --entrypoint sh minio/mc:latest -c "
-  mc alias set local http://localhost:9000 backup \"\${MINIO_ROOT_PASSWORD}\" &&
+  mc alias set local http://localhost:<your MinIO port> backup \"${MINIO_ROOT_PASSWORD}\" &&
   mc mb local/backups
 "
 ```
 
-**Discussion (add to Google Doc):** MinIO provides an S3-compatible API. If you later wanted to move backups to AWS S3, what would change in your restic configuration? What would NOT change? Your backup target (MinIO) runs inside the same team container as your application - what class of failure would destroy both your application data AND your backups simultaneously? How would you redesign the backup target placement to survive that failure?
+Expected: `Bucket created successfully 'local/backups'.`
+
+**Discussion (add to Google Doc):** MinIO provides an S3-compatible API. If you later wanted to move backups to AWS S3, what would change in your restic configuration? What would NOT change? Your backup target (MinIO) runs inside the same k3d cluster, on the same VM, as your application - what class of failure would destroy both your application data AND your backups simultaneously? How would you redesign the backup target placement to survive that failure?
 
 ---
 
 ### Part 2: Configure restic Backups
 
-**Step 6.** Install restic.
+**Step 7.** Confirm restic is available on your team's VM.
 
 ```bash
-sudo dnf install -y restic
+restic version
 ```
 
-**Step 7.** Create `week-8/restic-env.sh` and also make sure to add it into your .gitignore. Source this file before running any restic commands.
+If the command is not found, check with the professor or TA before continuing.
+
+**Step 8.** Open `week-8/restic-env.sh` and set `MINIO_PORT` to your team's MinIO port. The file reads your passwords from `week-8/.env.backup`, so it contains no secrets and is safe to commit. Source this file before running any restic commands.
 
 ```bash
-export RESTIC_REPOSITORY="s3:http://localhost:9000/backups"
-export AWS_ACCESS_KEY_ID=backup
+# Usage: source week-8/restic-env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/.env.backup"
+export MINIO_PORT=9300   # TODO: change to your team's MinIO port
+export RESTIC_REPOSITORY="s3:http://localhost:${MINIO_PORT}/backups"
+export AWS_ACCESS_KEY_ID="${MINIO_ROOT_USER}"
 export AWS_SECRET_ACCESS_KEY="${MINIO_ROOT_PASSWORD}"
-export RESTIC_PASSWORD="changethispassword"
+export RESTIC_PASSWORD
 ```
 
-Replace `changethispassword` with a strong password your team generates and records somewhere safe. If this value is lost, your backups cannot be decrypted.
-
-**Step 8.** Initialize the restic repository.
+**Step 9.** Initialize the restic repository.
 
 ```bash
 source week-8/restic-env.sh
 restic init
 ```
 
-Expected: `created restic repository <id> at s3:http://localhost:9000/backups`
+Expected: `created restic repository <id> at s3:http://localhost:<your MinIO port>/backups`
 
-**Step 9.** Take a test backup.
+**Step 10.** Take a test backup. Your database lives inside the cluster, so instead of copying its data files, you back up a `pg_dump` of the database. `pg_dump` runs inside the `db` pod, and its output streams straight into restic.
 
 ```bash
 source week-8/restic-env.sh
-sudo -E restic backup /var/lib/docker/volumes/week-2_db-data/_data --tag postgres --tag manual
+kubectl exec deploy/db -- pg_dump -U appuser -d statustracker --clean --if-exists \
+  | restic backup --stdin --stdin-filename statustracker.sql --tag postgres --tag manual
 ```
 
-**Step 10.** Verify the backup exists.
+> **Why `pg_dump` instead of copying the data files?** Copying a running database's files can capture them halfway through a write. `pg_dump` asks Postgres for a consistent snapshot of the data, so the backup is always restorable, even while the app is running. `--clean --if-exists` makes the dump drop and recreate each table when it is restored.
+
+**Step 11.** Verify the backup exists and contains your data.
 
 ```bash
 source week-8/restic-env.sh
 restic snapshots
+restic dump latest /statustracker.sql | wc -l
 ```
 
-Expected: a table showing one snapshot with timestamp, tags, and path.
+Expected: a table showing one snapshot with timestamp and tags, and a line count in the dozens or more. A count of `0` means the dump was empty, usually because the `kubectl exec` part failed: run `kubectl exec deploy/db -- pg_dump -U appuser -d statustracker | head` on its own to see the error, fix it, then take the backup again.
 
 **Take a screenshot of `restic snapshots` showing at least one snapshot. Add it to your team's Google Doc.**
 
-**Step 11.** Apply a retention policy.
+**Step 12.** Apply a retention policy.
 
 ```bash
 source week-8/restic-env.sh
@@ -154,14 +259,14 @@ restic forget --prune \
 
 ### Part 3: Automated Backups via GitHub Actions
 
-**Step 12.** Add restic credentials as GitHub Actions secrets (Settings > Secrets > Actions):
+**Step 13.** Add restic credentials as GitHub Actions secrets (Settings > Secrets > Actions):
 
 - `RESTIC_REPOSITORY`
 - `RESTIC_PASSWORD`
 - `AWS_ACCESS_KEY_ID`
 - `AWS_SECRET_ACCESS_KEY`
 
-**Step 13.** Create `.github/workflows/backup.yml`.
+**Step 14.** Create `.github/workflows/backup.yml`.
 
 ```yaml
 name: Scheduled Database Backup
@@ -192,9 +297,9 @@ jobs:
 
 **Discussion (add to Google Doc):** restic encrypts backups by default. You stored the encryption password as a GitHub Actions secret. What are the risks of this approach, and what would a production team do differently? The backup workflow runs at 02:00 UTC daily - what is your RPO based on this schedule? If the database is updated every 10 minutes, how much data is at risk in the worst case?
 
-**Step 14.** Trigger the backup workflow manually from the Actions tab.
+**Step 15.** Trigger the backup workflow manually from the Actions tab.
 
-> **Why this workflow can't actually succeed here.** `RESTIC_REPOSITORY` points at `http://localhost:9000`, your team's private MinIO instance. GitHub-hosted runners (`runs-on: ubuntu-latest`) execute on GitHub's own cloud infrastructure, where `localhost` refers to that runner, not your machine. There is no way to reach a machine's private `localhost` from outside it. This isn't a credentials or config problem, it's a fundamental reachability limit. This is intentional on MinIO's part: it's meant to stay private and local, not exposed to the internet. In a real organization, this exact problem is why teams use a self-hosted runner (registered on infrastructure that *can* reach the private target) or run scheduled jobs from inside their own network instead of a public cloud runner. Triggering this workflow will fail at the `restic snapshots` step with a connection-refused error -- that failure is expected, not something to debug away.
+> **Why this workflow can't actually succeed here.** `RESTIC_REPOSITORY` points at `http://localhost:<your MinIO port>`, a port-forward to your team's private MinIO instance. GitHub-hosted runners (`runs-on: ubuntu-latest`) execute on GitHub's own cloud infrastructure, where `localhost` refers to that runner, not your machine. There is no way to reach a machine's private `localhost` from outside it. This isn't a credentials or config problem, it's a fundamental reachability limit. This is intentional on MinIO's part: it's meant to stay private and local, not exposed to the internet. In a real organization, this exact problem is why teams use a self-hosted runner (registered on infrastructure that *can* reach the private target) or run scheduled jobs from inside their own network instead of a public cloud runner. Triggering this workflow will fail at the `restic snapshots` step with a connection-refused error -- that failure is expected, not something to debug away.
 
 **Take a screenshot of the workflow run failing at the `restic snapshots` step with a connection-refused error.** This confirms the workflow, YAML, secrets, and trigger are all correctly configured. The failure itself is the expected result given `RESTIC_REPOSITORY` points at a private, local-only address. Add the screenshot to your team's Google Doc.**
 
@@ -202,87 +307,88 @@ jobs:
 
 ### Part 4: Recovery Drill
 
-In order to go through this recovery drill, you will need to bring your Docker Compose stack up.
-```bash
-docker compose -f week-2/docker-compose.yml up -d
-```
-
-Give it a second, then confirm that it's healthy:
-```
-docker compose -f week-2/docker-compose.yml ps
-```
-
-**Step 15.** Record the row count before the drill.
+This drill runs against the application in your k3d cluster. Confirm it is healthy and that your MinIO port-forward from Step 5 is still running:
 
 ```bash
-docker compose -f week-2/docker-compose.yml exec db \
-  psql -U appuser -d statustracker -c "SELECT COUNT(*) FROM incidents;"
+kubectl get pods
+kubectl get pods -n backup
+```
+
+Record how many Flask replicas you are running, so you can restore the same number in Step 22:
+
+```bash
+kubectl get deployment flask -o jsonpath='{.spec.replicas}'; echo
+```
+
+**Step 16.** Record the row count before the drill.
+
+```bash
+kubectl exec deploy/db -- psql -U appuser -d statustracker -c "SELECT COUNT(*) FROM incidents;"
 ```
 
 Record in Google Doc under "Week 8 Recovery Drill."
 
-**Step 16.** Take a fresh pre-drill backup.
+**Step 17.** Take a fresh pre-drill backup.
 
 ```bash
 source week-8/restic-env.sh
-sudo -E restic backup /var/lib/docker/volumes/week-2_db-data/_data --tag postgres --tag pre-drill
+kubectl exec deploy/db -- pg_dump -U appuser -d statustracker --clean --if-exists \
+  | restic backup --stdin --stdin-filename statustracker.sql --tag postgres --tag pre-drill
 ```
 
-**Step 17.** Start a timer/stopwatch to measure your RTO. Drop the incidents table.
+**Step 18.** Start a timer/stopwatch to measure your RTO. Drop the incidents table.
 
 ```bash
-docker compose -f week-2/docker-compose.yml exec db \
-  psql -U appuser -d statustracker -c "DROP TABLE incidents;"
+kubectl exec deploy/db -- psql -U appuser -d statustracker -c "DROP TABLE incidents;"
 ```
 
-**Step 18.** Verify the data is gone.
+**Step 19.** Verify the data is gone. Replace `<your Kubernetes port>` with the number itself.
 
 ```bash
-curl http://localhost:8080/incidents
+curl http://localhost:<your Kubernetes port>/incidents
 ```
 
 Expected: an error response.
 
 **Take a screenshot of the application returning an error after `DROP TABLE`. Add it to your team's Google Doc.**
 
-**Step 19.** Stop application components to avoid writes during restore.
+**Step 20.** Stop Flask to avoid writes during the restore.
 
 ```bash
-docker compose -f week-2/docker-compose.yml stop flask nginx
+kubectl scale deployment flask --replicas=0
 ```
 
-**Step 20.** Restore the backup.
+**Step 21.** Restore the pre-drill backup. `restic dump` streams the saved SQL out of the backup, and `psql` inside the `db` pod replays it.
 
 ```bash
 source week-8/restic-env.sh
-sudo -E restic restore latest --target /tmp/restore --include /var/lib/docker/volumes/week-2_db-data/_data
+restic dump --tag pre-drill latest /statustracker.sql \
+  | kubectl exec -i deploy/db -- psql -U appuser -d statustracker
 ```
 
-**Step 20a.** Stop the database too (Step 19 only stopped `flask` and `nginx`. `db` must also be stopped before its data files can be safely replaced), then copy the restored data back into the live Docker volume, replacing what's currently there.
-```bash
-docker compose -f week-2/docker-compose.yml stop db
-sudo rm -rf /var/lib/docker/volumes/week-2_db-data/_data
-sudo cp -a /tmp/restore/var/lib/docker/volumes/week-2_db-data/_data /var/lib/docker/volumes/week-2_db-data/_data
-```
+You will see a series of `DROP`, `CREATE`, `ALTER`, and `COPY` lines. A `NOTICE` that something "does not exist, skipping" is expected, because the table was already dropped.
 
-**Step 21.** Restart the application.
+> **Why doesn't the database need to be stopped?** In the file-based approach, Postgres's data files had to be replaced while Postgres was stopped. A SQL restore goes through Postgres itself, so the database stays running and handles the restore like any other set of queries.
+
+**Step 22.** Restart Flask with the replica count you recorded before the drill.
 
 ```bash
-docker compose -f week-2/docker-compose.yml up -d
+kubectl scale deployment flask --replicas=<your replica count>
+kubectl rollout status deployment/flask
 ```
 
-**Step 22.** Verify the data is restored.
+**Step 23.** Verify the data is restored.
 
 ```bash
-docker compose -f week-2/docker-compose.yml exec db \
-  psql -U appuser -d statustracker -c "SELECT COUNT(*) FROM incidents;"
+kubectl exec deploy/db -- psql -U appuser -d statustracker -c "SELECT COUNT(*) FROM incidents;"
+curl http://localhost:<your Kubernetes port>/incidents
 ```
 
-Row count should match the pre-drill value.
+Row count should match the pre-drill value, and the application should return your incidents again.
 
 **Take a screenshot of the application returning the correct row count after restore. Add it to your team's Google Doc.**
 
-**Step 23.** Stop the timer/stopwatch. Record elapsed time as your measured RTO.
+**Step 24.** Stop the timer/stopwatch. Record elapsed time as your measured RTO.
 
 **Discussion (add to Google Doc):** How did your measured RTO compare to the 15-minute target? If it was over, which step took longest and what would you change?
 
@@ -290,22 +396,21 @@ Row count should match the pre-drill value.
 
 ### Runbook: Write and Commit
 
-Create `week-8/runbook.md`. Use this exact format. Both Week 8 and Week 9 use structurally identical runbooks.
+Fill in `week-8/runbook.md`. Use this exact format. Both Week 8 and Week 9 use structurally identical runbooks.
 
 ```markdown
 **Incident:** Database data loss recovery
 
 **Symptom:** Application returns errors or empty results for incident queries. Row count in incidents table drops to zero or table is missing.
 
-**Root Cause:** Table or data directory deleted. Confirmed by: SELECT COUNT(*) FROM incidents returns error "relation does not exist."
+**Root Cause:** Table or data deleted. Confirmed by: SELECT COUNT(*) FROM incidents returns error "relation does not exist."
 
 **Fix:**
-1. Stop application containers to prevent writes: docker compose stop flask nginx
+1. Stop Flask to prevent writes: kubectl scale deployment flask --replicas=0
 2. Identify the most recent clean snapshot: restic snapshots
-3. Restore data directory: restic restore <snapshot-id> --target /tmp/restore
-4. Copy restored data to the Docker volume path
-5. Restart the application: docker compose up -d
-6. Verify row count matches pre-incident count
+3. Restore the database dump: restic dump <snapshot-id> /statustracker.sql | kubectl exec -i deploy/db -- psql -U appuser -d statustracker
+4. Restart Flask: kubectl scale deployment flask --replicas=<count>
+5. Verify row count matches pre-incident count
 
 **Measured Before/After vs. Stated Target:**
 - Row count before incident: [your value]
@@ -314,13 +419,23 @@ Create `week-8/runbook.md`. Use this exact format. Both Week 8 and Week 9 use st
 - Actual RTO: [your measured time]
 ```
 
-Commit:
+Commit on a branch and merge through a pull request. The branch protection you set up in Week 6 blocks pushing directly to `main`.
 
 ```bash
-git add week-8/
+git switch -c week-8
+git add week-8/ .github/workflows/backup.yml .gitignore
 git commit -m "feat: add MinIO backup pipeline, restic config, and recovery runbook"
-git push origin main
+git push -u origin week-8
 ```
+
+Open a pull request from `week-8` into `main` on GitHub. Wait for the `build-and-push` check to pass, then merge it. Then update your local `main`:
+
+```bash
+git switch main
+git pull
+```
+
+Before committing, run `git status` and confirm `week-8/.env.backup` is **not** listed. It holds your real passwords.
 
 ---
 
@@ -329,9 +444,10 @@ git push origin main
 ```bash
 df -h
 docker system df
+kubectl get pvc -A
 ```
 
-The MinIO data volume and restic repository both consume disk. Record and compare to your Week 6 baseline in your Google Doc under "Week 8 Storage Check."
+MinIO's data now lives in a PersistentVolumeClaim inside your cluster's node containers, so it does not appear in `docker system df`. Record all three outputs and compare to your Week 6 baseline in your Google Doc under "Week 8 Storage Check."
 
 ---
 
@@ -342,10 +458,10 @@ The MinIO data volume and restic repository both consume disk. Record and compar
 #### Validation Check: MinIO Is Running
 
 ```bash
-docker ps --filter name=minio --format "{{.Status}}"
+kubectl get pods -n backup -l app=minio
 ```
 
-Expected: `Up X minutes`
+Expected: one pod, `1/1 Running`.
 
 #### Validation Check: At Least One restic Snapshot Exists
 
@@ -353,7 +469,7 @@ Expected: `Up X minutes`
 source week-8/restic-env.sh && restic snapshots
 ```
 
-Expected: at least one snapshot row.
+Expected: at least one snapshot row. This needs the MinIO port-forward from Step 5 to be running.
 
 #### Validation Check: Recovery Drill Succeeded
 
@@ -372,7 +488,8 @@ chmod +x ./scripts/check-week8.sh
 
 ### Deliverables
 
-- `week-8/restic-env.sh` committed (credentials placeholdered or omitted)
+- `week-8/minio.yaml` committed
+- `week-8/restic-env.sh` committed (with your MinIO port, and no passwords in it)
 - `.github/workflows/backup.yml` committed
 - `week-8/runbook.md` committed using the required format
 - Google Doc updated with recovery drill results (start time, end time, measured RTO, row count before and after)
