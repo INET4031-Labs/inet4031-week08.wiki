@@ -259,12 +259,16 @@ restic forget --prune \
 
 ### Part 3: Automated Backups via GitHub Actions
 
-**Step 13.** Add restic credentials as GitHub Actions secrets (Settings > Secrets > Actions):
+**Step 13.** Add restic credentials as GitHub Actions secrets (Settings > Secrets > Actions). Each secret's value is the actual value, not a variable name: GitHub stores exactly what you paste and does not fill in `${...}` variables. Run `cat week-8/.env.backup` to see your values.
 
-- `RESTIC_REPOSITORY`
-- `RESTIC_PASSWORD`
-- `AWS_ACCESS_KEY_ID`
-- `AWS_SECRET_ACCESS_KEY`
+| Secret name | Value to paste |
+| ----------- | -------------- |
+| `RESTIC_REPOSITORY` | `s3:http://localhost:<your MinIO port>/backups` |
+| `RESTIC_PASSWORD` | the `RESTIC_PASSWORD` value from `week-8/.env.backup` |
+| `AWS_ACCESS_KEY_ID` | `backup` (your `MINIO_ROOT_USER`) |
+| `AWS_SECRET_ACCESS_KEY` | the `MINIO_ROOT_PASSWORD` value from `week-8/.env.backup` |
+
+> **Why "AWS" when nothing here uses AWS?** MinIO speaks the same API as Amazon S3, and that API's credentials are named `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. restic reads those names for any S3-compatible server. Where restic actually connects is decided by `RESTIC_REPOSITORY`, which points at your MinIO, not at Amazon.
 
 **Step 14.** Create `.github/workflows/backup.yml`.
 
@@ -313,6 +317,17 @@ This drill runs against the application in your k3d cluster. Confirm it is healt
 kubectl get pods
 kubectl get pods -n backup
 ```
+
+Confirm the application responds before you break anything. Replace `<your Kubernetes port>` with the number itself:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:<your Kubernetes port>/health
+curl http://localhost:<your Kubernetes port>/incidents
+```
+
+Expected: `200`, then a JSON list containing your incidents. If either fails, fix the application before starting the drill. Otherwise you won't be able to tell in Step 23 whether a problem came from the drill or was already there.
+
+**Take a screenshot of the application returning your incidents before the drill. Add it to your team's Google Doc.**
 
 Record how many Flask replicas you are running, so you can restore the same number in Step 22:
 
